@@ -1,0 +1,255 @@
+#cloud-config
+hostname: ${hostname}
+fqdn: ${fqdn}
+manage_etc_hosts: true
+
+users:
+  - name: openstack
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    groups: [sudo, adm, netdev]
+    shell: /bin/bash
+    lock_passwd: false
+    passwd: "$6$Y3LlL2txA6Eo1Dqz$ShrZDJmRfdb0smGFKCDDni1GNneloqHjR4HBzbuM4L9HSVctDtiYSF5aIsca9BG8ziiyhEJMuvn.jhbU.vzur/"
+    ssh_authorized_keys:
+      - ${ssh_key}
+
+ssh_pwauth: true
+disable_root: true
+ssh_deletekeys: true
+ssh_genkeytypes: [rsa, ed25519]
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/99-openstack-hardening.conf
+    content: |
+      PasswordAuthentication yes
+      PermitRootLogin no
+      PubkeyAuthentication yes
+      AllowUsers openstack
+      Ciphers aes256-ctr,aes192-ctr,aes128-ctr
+      MACs hmac-sha2-512,hmac-sha2-256
+      KexAlgorithms curve25519-sha256@libssh.org,ecdh-sha2-nistp521,ecdh-sha2-nistp384,ecdh-sha2-nistp256
+      MaxAuthTries 3
+      ClientAliveInterval 300
+      ClientAliveCountMax 3
+    permissions: '0644'
+    owner: root:root
+
+  - path: /etc/hosts
+    content: |
+      127.0.0.1 localhost
+      ::1       localhost ip6-localhost ip6-loopback
+      10.0.0.11 controller.${domain_name} controller
+      10.0.0.21 compute.${domain_name} compute
+      10.0.0.31 storage.${domain_name} storage
+%{ if node_type != "storage" ~}
+      203.0.113.11 controller-ext
+      203.0.113.21 compute-ext
+      172.16.1.11 controller-tunnel  # Updated IP
+      172.16.1.21 compute-tunnel     # Updated IP
+%{ endif ~}
+    permissions: '0644'
+    owner: root:root
+
+  - path: /etc/chrony/chrony.conf
+    content: |
+      pool 2.ubuntu.pool.ntp.org iburst maxsources 4
+      pool 0.ubuntu.pool.ntp.org iburst maxsources 1
+      allow 10.0.0.0/24
+      driftfile /var/lib/chrony/chrony.drift
+      makestep 1.0 3
+      rtcsync
+      local stratum 10
+    permissions: '0644'
+    owner: root:root
+
+  - path: /etc/netplan/50-cloud-init.yaml
+    content: |
+      network:
+        version: 2
+        ethernets:
+          ens3:
+            dhcp4: false
+            addresses:
+              - ${management_ip}/24
+            routes:
+              - to: default
+                via: 10.0.0.1
+            nameservers:
+              addresses: [8.8.8.8, 8.8.4.4]
+%{ if node_type != "storage" ~}
+          ens4:
+            dhcp4: false
+            addresses:
+              - ${provider_ip}/24
+          ens5:
+            dhcp4: false
+            addresses:
+              - ${overlay_ip}/24
+%{ endif ~}
+    permissions: '0644'
+    owner: root:root
+
+  - path: /usr/local/bin/setup-openstack-network.sh
+    content: |
+      #!/bin/bash
+      set -e
+      
+      echo "Configuring OpenStack network for ${node_type}..."
+      
+      # Configuration spécifique selon le type de nœud
+%{ if node_type != "storage" ~}
+      echo "Installing and configuring OpenVSwitch for ${node_type}..."
+      systemctl enable openvswitch-switch
+      systemctl start openvswitch-switch
+      
+      # Attendre que OVS soit prêt
+      sleep 5
+      
+      ovs-vsctl --may-exist add-br br-provider
+      ovs-vsctl --may-exist add-br br-int
+      
+      echo "OpenVSwitch bridges configured"
+%{ else ~}
+      echo "Storage node - skipping OpenVSwitch configuration"
+%{ endif ~}
+      
+      # Application de la configuration réseau (avec privilèges root)
+      echo "Applying network configuration..."
+      
+      # Vérifier la configuration Netplan
+      netplan try --timeout=30
+      if [ $? -eq 0 ]; then
+        echo "Netplan configuration valid, applying..."
+        netplan apply
+      else
+        echo "Netplan configuration invalid, keeping current config"
+        exit 1
+      fi
+      
+      # Attendre que les interfaces soient opérationnelles
+      sleep 10
+      
+      # Vérifier que les interfaces sont UP
+      echo "Checking network interfaces status..."
+      ip link show ens3 | grep "state UP" || echo "Warning: ens3 not UP"
+      
+%{ if node_type != "storage" ~}
+      ip link show ens4 | grep "state UP" || echo "Warning: ens4 not UP"
+      ip link show ens5 | grep "state UP" || echo "Warning: ens5 not UP"
+%{ endif ~}
+      
+      # Redémarrer SSH après la configuration réseau
+      systemctl restart sshd
+      
+      echo "Network configuration completed for ${node_type}"
+      
+      # Log final de vérification
+      echo "=== Network Status ===" >> /var/log/openstack-setup.log
+      ip addr show >> /var/log/openstack-setup.log
+      echo "=== Route Table ===" >> /var/log/openstack-setup.log
+      ip route show >> /var/log/openstack-setup.log
+      
+    permissions: '0755'
+    owner: root:root
+
+  - path: /etc/systemd/system/openstack-network-setup.service
+    content: |
+      [Unit]
+      Description=OpenStack Network Setup
+      After=network.target cloud-init.service
+      Wants=network.target
+      Before=sshd.service
+      
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/bin/setup-openstack-network.sh
+      StandardOutput=journal
+      StandardError=journal
+      TimeoutStartSec=300
+      User=root
+      Group=root
+      
+      [Install]
+      WantedBy=multi-user.target
+    permissions: '0644'
+    owner: root:root
+
+  - path: /usr/local/bin/check-network.sh
+    content: |
+      #!/bin/bash
+      echo "=== Network Interfaces Status ==="
+      ip addr show
+      echo ""
+      echo "=== Route Table ==="
+      ip route show
+      echo ""
+      echo "=== DNS Resolution Test ==="
+      nslookup google.com || echo "DNS resolution failed"
+      echo ""
+      echo "=== Connectivity Test ==="
+      ping -c 3 8.8.8.8 || echo "Internet connectivity failed"
+    permissions: '0755'
+    owner: openstack:openstack
+
+  - path: /etc/polkit-1/localauthority/50-local.d/netplan-openstack.pkla
+    content: |
+      [Allow openstack user to run netplan]
+      Identity=unix-user:openstack
+      Action=org.freedesktop.networkmanager.*
+      ResultAny=yes
+      ResultInactive=yes
+      ResultActive=yes
+    permissions: '0644'
+    owner: root:root
+
+runcmd:
+  - apt-get update
+  - apt-get upgrade -y
+  
+  - apt-get install -y qemu-guest-agent chrony curl wget htop net-tools
+  
+%{ if node_type != "storage" ~}
+  - apt-get install -y openvswitch-switch openvswitch-common
+%{ endif ~}
+  
+  - systemctl enable qemu-guest-agent
+  - systemctl start qemu-guest-agent
+  - systemctl enable ssh
+  - systemctl start ssh
+  - systemctl enable chrony
+  - systemctl restart chrony
+  
+  - echo 'net.ipv4.ip_forward=1' >> /etc/sysctl.conf
+  - echo 'net.ipv4.conf.all.rp_filter=0' >> /etc/sysctl.conf
+  - echo 'net.ipv4.conf.default.rp_filter=0' >> /etc/sysctl.conf
+  - sysctl -p
+  
+  - echo '* soft nofile 65536' >> /etc/security/limits.conf
+  - echo '* hard nofile 65536' >> /etc/security/limits.conf
+  - echo '* soft nproc 32768' >> /etc/security/limits.conf
+  - echo '* hard nproc 32768' >> /etc/security/limits.conf
+  
+  - mkdir -p /var/log/openstack
+  - chown openstack:openstack /var/log/openstack
+  
+  - systemctl daemon-reload
+  - systemctl enable openstack-network-setup.service
+  - systemctl start openstack-network-setup.service
+  
+  - echo "Node ${node_type} configured at $(date)" > /var/log/openstack-setup.log
+  - echo "Management IP: ${management_ip}" >> /var/log/openstack-setup.log
+%{ if node_type != "storage" ~}
+  - echo "Provider IP: ${provider_ip}" >> /var/log/openstack-setup.log
+  - echo "Overlay IP: ${overlay_ip}" >> /var/log/openstack-setup.log
+%{ endif ~}
+  - echo "Node type: ${node_type}" >> /var/log/openstack-setup.log
+  
+  - ping -c 3 8.8.8.8 >> /var/log/openstack-setup.log || echo "Internet connectivity test failed" >> /var/log/openstack-setup.log
+  - echo "Setup completed at $(date)" >> /var/log/openstack-setup.log
+
+power_state:
+  mode: reboot
+  message: "Rebooting after initial network configuration"
+  timeout: 30
+  condition: true

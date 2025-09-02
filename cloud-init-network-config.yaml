@@ -1,0 +1,24 @@
+# Configuration réseau cloud-init pour OpenStack
+# Version avec configuration DHCP initiale, puis IP statiques
+
+version: 2
+ethernets:
+  # Interface Management - tous les nœuds
+  ens3:
+    dhcp4: true
+    dhcp6: false
+    optional: true
+    
+  %{ if node_type != "storage" ~}
+  # Interface Provider - Controller et Compute seulement
+  ens4:
+    dhcp4: true
+    dhcp6: false
+    optional: true
+    
+  # Interface Overlay - Controller et Compute seulement
+  ens5:
+    dhcp4: true
+    dhcp6: false
+    optional: true
+  %{ endif ~}

@@ -1,0 +1,27 @@
+private key : terraform output -raw ssh_private_key > ~/.ssh/openstack_key.pem
+
+ ssh -i ~/.ssh/openstack_key.pem openstack@10.0.0.21 
+  ssh-keygen -f "/root/.ssh/known_hosts" -R "10.0.0.21"
+
+
+
+Solution 1 : Utiliser les répertoires autorisés par AppArmor
+Déplacez vos images vers un répertoire déjà autorisé par AppArmor :
+
+sudo mv /var/lib/libvirt/images/openstack/ubuntu-22.04-base.qcow2 /var/lib/libvirt/images/
+# Ajuster les permissions
+sudo chown libvirt-qemu:libvirt-qemu /var/lib/libvirt/images/ubuntu-22.04-base.qcow2
+sudo chmod 644 /var/lib/libvirt/images/ubuntu-22.04-base.qcow2
+
+
+Solution 2 : Modifier la configuration AppArmor pour libvirt
+Éditez le profil AppArmor de libvirt :
+bash : sudo nano /etc/apparmor.d/local/abstractions/libvirt-qemu
+Ajoutez ces lignes :
+# Autoriser l'accès au répertoire openstack
+/var/lib/libvirt/images/openstack/** rwk,
+/var/lib/libvirt/images/openstack/ r,
+Puis rechargez le profil :
+bashsudo systemctl reload apparmor
+# ou
+sudo apparmor_parser -r /etc/apparmor.d/usr.sbin.libvirtd
